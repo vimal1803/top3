@@ -1,0 +1,58 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Alpha Aggressor</title>
+<style>
+:root{--bg:#f6f7fb;--surface:#fff;--text:#111827;--muted:#6b7280;--line:#e5e7eb;--accent:#4f46e5;--pos:#15803d;--neg:#b91c1c;--pos-bg:#dcfce7;--neg-bg:#fee2e2;--warn-bg:#fef3c7;--warn:#92400e;--shadow:0 1px 3px rgba(0,0,0,.08)}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1117;--surface:#181b24;--text:#e5e7eb;--muted:#9ca3af;--line:#2a2f3c;--accent:#818cf8;--pos:#4ade80;--neg:#f87171;--pos-bg:#14351f;--neg-bg:#3b1717;--warn-bg:#3a2e0f;--warn:#fcd34d;--shadow:none}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1000px;margin:0 auto;padding:20px 16px 60px}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:6px}h1{font-size:22px;margin:0 auto 0 0}
+.chip{background:var(--surface);border:1px solid var(--line);border-radius:99px;padding:4px 12px;font-size:13px}
+.sub{color:var(--muted);margin:0 0 16px;font-size:13px}.muted{color:var(--muted)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px;margin:14px 0;box-shadow:var(--shadow)}h2{font-size:16px;margin:0 0 4px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}
+.pick{border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--surface)}.pick b.sym{font-size:19px}.pick .rk{float:right;color:var(--muted);font-weight:700}
+.big{font-size:22px;font-weight:700}.kv{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px dashed var(--line);font-size:14px}.kv:last-child{border:0}
+.badge{display:inline-block;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:700}.b-BUY{background:var(--pos-bg);color:var(--pos)}.b-SELL{background:var(--neg-bg);color:var(--neg)}.b-HOLD{background:var(--warn-bg);color:var(--warn)}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase}
+.wrap{overflow-x:auto}.note{padding:11px 14px;border-radius:10px;margin:10px 0;background:var(--warn-bg);color:var(--warn)}
+.pos{color:var(--pos)}.neg{color:var(--neg)}button{font:inherit;border:1px solid var(--line);background:var(--surface);color:var(--text);border-radius:9px;padding:6px 12px;cursor:pointer}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.kpi{border:1px solid var(--line);border-radius:10px;padding:10px}.kpi span{font-size:12px;color:var(--muted)}.kpi b{display:block;font-size:19px}
+a{color:var(--accent)}code{background:var(--bg);padding:1px 5px;border-radius:5px;font-size:13px}svg{width:100%;height:auto}
+</style></head><body><main>
+<header><h1>Alpha Aggressor</h1><span class="chip" id="c_date">Prices &ndash;</span><span class="chip" id="c_vix">VIX &ndash;</span><button id="rf" title="Download fresh prices now">Refresh</button></header>
+<p class="sub" id="rule">Loading...</p><div id="banner"></div>
+<div class="card"><h2>Top 3 to buy</h2><p class="sub">Ranked by monthly momentum among names that pass the buy rule. Orders fill at the next close.</p><div class="cards" id="top3"></div></div>
+<div class="card"><h2>Model portfolio today</h2><p class="sub" id="slots"></p><div class="wrap" id="hold"></div></div>
+<div class="card"><h2>Would this have worked?</h2><p class="sub" id="bt_sub"></p><div class="kpis" id="kpis"></div><div id="chart" style="margin-top:12px"></div></div>
+<div class="card"><h2>All names</h2><div class="wrap" id="watch"></div></div>
+<div class="card"><h2>API</h2><p class="muted">Same data, always current: <code>/api/top3</code> (JSON), <code>/api/top3?format=csv</code>, <code>/api/signals</code> (everything). Sheets: <code>=IMPORTDATA("<span id="u"></span>/api/top3?format=csv")</code></p></div>
+<p class="sub">Past results do not predict the future. Not financial advice.</p>
+</main><script>
+const $=s=>document.querySelector(s),f=(v,d=2)=>v==null?'&ndash;':(+v).toFixed(d),pc=v=>v==null?'&ndash;':`<span class="${v<0?'neg':v>0?'pos':''}">${(+v).toFixed(1)}%</span>`;
+$('#u').textContent=location.origin;
+const table=(h,r,e)=>r.length?`<table><tr>${h.map(x=>`<th>${x}</th>`).join('')}</tr>${r.map(x=>`<tr>${x.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</table>`:`<p class="muted">${e}</p>`;
+const nm=x=>`<b>${x.symbol}</b><br><span class="muted" style="font-size:12px">${x.name||''}</span>`;
+function chart(el,c){const W=900,H=240,pl=44,pr=8,pt=10,pb=22,s=[['Rule',c.rule,'#4f46e5'],['Nifty 500',c.nifty500,'#9ca3af']],all=s.flatMap(x=>x[1]),lo=Math.min(...all),hi=Math.max(...all),n=c.dates.length,
+ x=i=>pl+i/(n-1)*(W-pl-pr),y=v=>pt+(1-(v-lo)/(hi-lo))*(H-pt-pb);
+ el.innerHTML=`<svg viewBox="0 0 ${W} ${H}">${[0,1,2,3].map(i=>{const v=lo+(hi-lo)*i/3;return`<line x1="${pl}" x2="${W-pr}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${pl-5}" y="${y(v)+4}" font-size="11" text-anchor="end" fill="var(--muted)">${v.toFixed(0)}</text>`}).join('')}
+ ${s.map(([_,d,col])=>`<polyline fill="none" stroke="${col}" stroke-width="2" points="${d.map((v,i)=>x(i).toFixed(1)+','+y(v).toFixed(1)).join(' ')}"/>`).join('')}
+ <text x="${pl}" y="${H-4}" font-size="11" fill="var(--muted)">${c.dates[0]}</text><text x="${W-pr}" y="${H-4}" font-size="11" text-anchor="end" fill="var(--muted)">${c.dates[n-1]}</text></svg>
+ <div style="font-size:12px"><span style="color:#4f46e5">&#9632;</span> Rule (growth of 100) &nbsp; <span style="color:#9ca3af">&#9632;</span> Nifty 500</div>`}
+async function load(){let r,j;try{r=await fetch('/api/signals');j=await r.json()}catch(e){$('#banner').innerHTML='<div class="note">Cannot reach the server. Retrying...</div>';return setTimeout(load,15000)}
+ if(r.status==202){$('#banner').innerHTML=`<div class="note">Starting up: ${j.detail} This page refreshes by itself.</div>`;return setTimeout(load,8000)}
+ $('#banner').innerHTML=(j.stale?`<div class="note">Showing prices to ${j.data_date}; the latest session (${j.expected_session}) has not been downloaded${j.refreshing?' yet, updating now':''}${j.refresh_error?'. Last error: '+j.refresh_error:''}.</div>`:'')+(j.refreshing&&!j.stale?'<div class="note">Updating prices...</div>':'');
+ $('#c_date').innerHTML=`Prices <b>${j.data_date}</b>`;$('#c_vix').innerHTML=`VIX <b>${j.vix}</b>`;$('#rule').textContent=j.rule;
+ $('#top3').innerHTML=j.top3.length?j.top3.map((x,i)=>`<div class="pick"><span class="rk">#${i+1}</span><b class="sym">${x.symbol}</b> <span class="badge b-BUY">${x.model_buys_today?'BUY TODAY':'ELIGIBLE'}</span><div class="muted" style="font-size:12px;margin-bottom:8px">${x.name}</div>
+  <div class="big">&#8377;${f(x.price)}</div>
+  <div class="kv"><span>Initial stop</span><b>&#8377;${f(x.stop)} (-${x.stop_pct}%)</b></div><div class="kv"><span>Then</span><b>trail 3x volatility after +5%</b></div><div class="kv"><span>Sell if</span><b>close below EMA5 (${f(x.exit_rule.match(/\(([\d.]+)\)/)[1])})</b></div>
+  <div class="kv"><span>Signal</span><b>${x.signal}</b></div><div class="kv"><span>Size</span><b>${x.size_pct_of_capital}% of capital</b></div></div>`).join(''):'<p class="muted">No name passes the buy rule today.</p>';
+ document.querySelectorAll(".fullnote").forEach(e=>e.remove());document.querySelector("#top3").insertAdjacentHTML('beforebegin',j.free_slots==0?'<p class="sub" style="margin-top:-8px"><b>All holdings are full</b>, so these are next in line when a slot frees up.</p>':'');
+ $('#slots').textContent=`${j.slots} holdings allowed, ${j.free_slots} free. Stops are checked on closing prices.`;
+ $('#hold').innerHTML=table(['Name','Action','Close','Stop','EMA5'],j.holdings.map(x=>[nm(x),`<span class="badge b-${x.action}">${x.action}</span>`,f(x.price),x.stop?f(x.stop):'&ndash;',x.ema5?f(x.ema5):'&ndash;']),'All cash. No positions under the rule.');
+ const b=j.backtest;$('#bt_sub').textContent=`${b.years} years of history, 0.15% cost each side, no look-ahead.`;
+ $('#kpis').innerHTML=[['Return a year',pc(b.full.cagr)],['Worst fall',pc(b.full.maxdd)],['Sharpe',f(b.full.sharpe)],['Last 252 sessions',pc(b.last_year.total)]].map(([a,v])=>`<div class="kpi"><span>${a}</span><b>${v}</b></div>`).join('');
+ chart($('#chart'),j.curve);
+ $('#watch').innerHTML=table(['Name','Signal','Close','Momentum','vs EMA20','Rule says'],j.watchlist.map(x=>[nm(x),x.signal,f(x.price),f(x.momentum),pc(x.vs_ema20_pct),x.sell_rule_on?'Sell rule on':x.can_buy?'Can buy':'&ndash;']),'');
+ setTimeout(load,j.refreshing?8000:300000)}
+$('#rf').onclick=async()=>{await fetch('/api/refresh',{method:'POST'});$('#banner').innerHTML='<div class="note">Updating prices...</div>';setTimeout(load,6000)};
+load();
+</script></body></html>
