@@ -1,5 +1,6 @@
 """Alpha Aggressor, simple edition: one fixed rule, a web page and a JSON API, always on the latest prices.
 
+Gives only the new buy recommendations (top 3), nothing else.
 Rule: buy "Strong Buy" and "Neutral" names; sell when the close drops below EMA5; once a trade is up 5% trail a
 stop at 3x the name's daily volatility; initial stop 6% below entry; 3 holdings; 5-day cooldown after a stop; 0.15% cost.
 
@@ -90,60 +91,92 @@ def download():
 
 
 # ------------------------------------------------------------------ the rule
+RULE_TEXT = "Buy Strong Buy + Neutral | sell below EMA5 | trail 3x volatility after +5% | initial stop 6%"
+
+
 def compute():
     w.CACHE.clear()
     c, F = w.parse(RULES), w.features(bs.TICKERS)
     r = w.simulate(F, c, detail=True)
     ent, ex, buy, acc = w.masks(F, c)
     names, days, W = F["tickers"], F["days"], r["W"]
+    p_all = F["p"]
     p, init = F["p"][-1], float(RULES["init_stop"])
     vix = float(F["vix"][-1, 0])
     rank = np.nan_to_num(F["mc"][-1], nan=-1e9)
     signal = lambda k: "Strong Buy" if buy[-1, k] else "Accumulating" if acc[-1, k] else "Neutral"
-    model = {}
+    fill, lv = r["fill"], r["levels"]
+    cost = float(RULES["cost"]) / 100
+    nxt = days[-1] + pd.offsets.BDay(1)                          # the next session (exchange holidays are not known here)
+    nxt_s = f"{nxt:%Y-%m-%d}"
+    dstr = lambda i: f"{days[i]:%Y-%m-%d}"
+    # every trade the rule made: the order is decided at a close and fills at the next close
+    closed, active = [], []
     for k, t in enumerate(names):
-        now, before = W[-1, k] > 0, W[-2, k] > 0
-        if now or before:
-            model[t] = "BUY" if now and not before else "HOLD" if now else "SELL"
-
-    def row(k):
-        t = names[k]
-        return dict(ticker=t, symbol=t.replace(".NS", ""), name=NAMES.get(t, ""), signal=signal(k), price=round(float(p[k]), 2),
-                    momentum=round(float(F["mc"][-1, k]), 2), vs_ema20_pct=round(float((p[k] / F["e20"][-1, k] - 1) * 100), 2))
-
+        on = fill[:, k] > 1e-9
+        i = 0
+        while i < len(on):
+            if not on[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < len(on) and on[j + 1]:
+                j += 1
+            end = j + 1 if j + 1 < len(on) else None
+            a0 = float(p_all[i, k])
+            if end is not None:
+                b0 = float(p_all[end, k])
+                why = "stop hit" if r["stopped"][end - 1, k] else "close below EMA5"
+                closed.append(dict(symbol=t.replace(".NS", ""), entry_date=dstr(i), entry_price=round(a0, 2), exit_date=dstr(end), exit_price=round(b0, 2),
+                                   days_held=int(end - i), return_pct=round((b0 / a0 - 1 - 2 * cost) * 100, 2), exit_reason=why))
+            else:
+                active.append((k, i, a0, W[-1, k] <= 0))        # last flag: exit already signalled today
+            i = j + 1
+    avg_days = float(np.mean([x["days_held"] for x in closed])) if closed else None
+    typical = (days[-1] + pd.offsets.BDay(1 + int(round(avg_days)))).strftime("%Y-%m-%d") if avg_days else None
+    OPEN_EXIT = "open"
+    ema5 = lambda k: "close below EMA5 (%.2f) while price is more than 1%% above EMA20" % F["e5"][-1, k]
+    base = lambda k: dict(symbol=names[k].replace(".NS", ""), name=NAMES.get(names[k], ""), signal=signal(k), price=round(float(p[k]), 2),
+                          momentum=round(float(F["mc"][-1, k]), 2), stop_pct=init, exit_rule=ema5(k), trail_rule="after +5%: trail 3x daily volatility",
+                          size_pct_of_capital=round(100.0 / RULES["slots"], 1))
     picks = []
-    for k in np.argsort(-rank, kind="stable"):
-        t = names[k]
-        if not F["live"][-1, k] or not ent[-1, k] or model.get(t) in ("HOLD", "SELL"):
-            continue
-        d = row(k)
-        d.update(action="BUY", model_buys_today=model.get(t) == "BUY", stop=round(float(p[k]) * (1 - init / 100), 2), stop_pct=init,
-                 exit_rule="close below EMA5 (%.2f)" % F["e5"][-1, k], trail_rule="after +5%: trail 3x daily volatility",
-                 size_pct_of_capital=round(100.0 / RULES["slots"], 1))
-        picks.append(d)
-    picks.sort(key=lambda d: not d["model_buys_today"])         # names the portfolio really buys today come first
-    holdings = []
-    for k, t in enumerate(names):
-        if model.get(t) in ("HOLD", "SELL"):
-            d = row(k)
-            lvl = float(r["levels"][-1, k])
-            d.update(action=model[t], stop=round(lvl, 2) if lvl else None, ema5=round(float(F["e5"][-1, k]), 2))
-            holdings.append(d)
-    holdings += [dict(row(names.index(t)), action="BUY", stop=round(float(p[names.index(t)]) * (1 - init / 100), 2)) for t in model if model[t] == "BUY"]
-    holdings.sort(key=lambda d: ["SELL", "BUY", "HOLD"].index(d["action"]))
-    watch = [dict(row(k), can_buy=bool(ent[-1, k]), sell_rule_on=bool(ex[-1, k])) for k in np.argsort(-rank, kind="stable") if F["live"][-1, k]]
-    full, year = w.stats(r["daily"]), w.stats(r["daily"][-252:])
-    bench = F["bench"]
-    step = max(1, len(days) // 300)
+    for k in range(len(names)):                                  # today's new buys: signalled at the last close, fill at the next close
+        if W[-1, k] > 0 and fill[-1, k] <= 1e-9:
+            picks.append(dict(base(k), status="NEW", entry_date=nxt_s, entry_price=None, exit_date=OPEN_EXIT, typical_exit_date=typical, pnl_pct=None,
+                              stop=round(float(p[k]) * (1 - init / 100), 2)))
+    for k, i0, a0, selling in active:                            # open trades stay as they were recommended, with the exit still open
+        lvl = float(lv[-1, k])
+        picks.append(dict(base(k), status="EXIT TODAY" if selling else "OPEN", entry_date=dstr(i0), entry_price=round(a0, 2),
+                          exit_date=(nxt_s + " (sell at the next close)") if selling else OPEN_EXIT, typical_exit_date=None,
+                          pnl_pct=round((float(p[k]) / a0 - 1) * 100, 2), stop=round(lvl, 2) if lvl else round(a0 * (1 - init / 100), 2)))
+    taken = {x["symbol"] for x in picks}
+    for k in np.argsort(-rank, kind="stable"):                   # free spots: next names that pass the buy rule
+        if len(picks) >= RULES["slots"]:
+            break
+        if F["live"][-1, k] and ent[-1, k] and names[k].replace(".NS", "") not in taken:
+            picks.append(dict(base(k), status="WAITING", entry_date=nxt_s, entry_price=None, exit_date=OPEN_EXIT, typical_exit_date=typical, pnl_pct=None,
+                              stop=round(float(p[k]) * (1 - init / 100), 2)))
+    picks.sort(key=lambda d: ["NEW", "OPEN", "EXIT TODAY", "WAITING"].index(d["status"]))
+    closed.sort(key=lambda d: d["exit_date"], reverse=True)
+    rt = [x["return_pct"] for x in closed]
+    wins, losses = [x for x in rt if x > 0], [x for x in rt if x <= 0]
+    model = dict(target_pct=round(float(np.median(wins)), 2) if wins else None, avg_return_pct=round(float(np.mean(rt)), 2) if rt else None,
+                 win_rate_pct=round(100 * len(wins) / len(rt), 1) if rt else None, avg_loss_pct=round(float(np.mean(losses)), 2) if losses else None, trades=len(rt))
+    stats = dict(trades=len(rt), win_rate_pct=round(100 * sum(x > 0 for x in rt) / len(rt), 1) if rt else None, avg_return_pct=round(float(np.mean(rt)), 2) if rt else None,
+                 avg_days_held=round(avg_days, 1) if avg_days else None, best_pct=max(rt) if rt else None, worst_pct=min(rt) if rt else None, years=round(len(days) / 252, 1))
+    d = np.asarray(r["daily"])
+    full, year = w.stats(d), w.stats(d[-252:])
+    eq = np.cumprod(1 + d)
+    dd = (eq / np.maximum.accumulate(eq) - 1) * 100
+    step = max(1, len(days) // 400)
+    idx = list(range(0, len(days), step)) + ([len(days) - 1] if (len(days) - 1) % step else [])
+    curve = dict(dates=[f"{days[i]:%Y-%m-%d}" for i in idx], rule=np.round(eq[idx] * 100, 1).tolist(),
+                 nifty500=np.round(np.cumprod(1 + F["bench"])[idx] * 100, 1).tolist(), drawdown=np.round(dd[idx], 1).tolist())
     return dict(
-        data_date=f"{days[-1]:%Y-%m-%d}", generated_at=datetime.now(IST).isoformat(timespec="seconds"),
-        vix=round(vix, 2), rule="Buy Strong Buy + Neutral | sell below EMA5 | trail 3x volatility after +5% | initial stop 6% | 3 holdings",
-        top3=picks[:3], holdings=holdings, watchlist=watch,
-        slots=RULES["slots"], free_slots=max(0, RULES["slots"] - sum(1 for v in model.values() if v in ("HOLD",))),
-        backtest=dict(full=full, last_year=year, years=round(len(days) / 252, 1)),
-        curve=dict(dates=[f"{d:%Y-%m-%d}" for d in days[::step]], rule=np.round(np.cumprod(1 + r["daily"])[::step] * 100, 1).tolist(),
-                   nifty500=np.round(np.cumprod(1 + bench)[::step] * 100, 1).tolist()),
-        note="Past results do not predict the future. Not financial advice.")
+        data_date=f"{days[-1]:%Y-%m-%d}", generated_at=datetime.now(IST).isoformat(timespec="seconds"), vix=round(vix, 2), rule=RULE_TEXT,
+        top3=picks, model=model, recent_trades=closed, trade_stats=stats, curve=curve,
+        backtest=dict(full=full, last_year=year, years=stats["years"]), slots=RULES["slots"],
+        note="Entry and exit dates come from the rule's backtest: an order is decided at a close and fills at the next close. Past results do not predict the future. Not financial advice.")
 
 
 def refresh(force=False):
@@ -203,7 +236,7 @@ def snapshot():
 # ------------------------------------------------------------------ web
 @app.before_request
 def wake():
-    if request.path in ("/", "/api/signals", "/api/top3", "/api/top3.csv"):
+    if request.path in ("/", "/api/top3", "/api/top3.csv", "/api/history"):
         kick()
 
 
@@ -229,24 +262,78 @@ def warming(st):
     return jsonify(status="warming_up", detail=st["step"] or "Downloading prices and calculating; try again in a minute or two.", error=st["refresh_error"]), 202
 
 
-@app.get("/api/signals")
-def signals():
-    r, st = snapshot()
-    return jsonify(dict(r, **st)) if r else warming(st)
+TICK = {"OIL.NS": 0.05}                                          # every other name here is an ETF with a 0.01 tick
+
+
+def tick(sym, v, mode="nearest"):
+    t = TICK.get(sym + ".NS", 0.01)
+    n = v / t
+    n = np.ceil(n - 1e-9) if mode == "up" else np.floor(n + 1e-9) if mode == "down" else round(n)
+    return round(float(n * t), 2)
+
+
+def with_gtt(x, m, capital):
+    """Add entry / exit / expected-return fields and ready-to-send Zerodha Kite GTT payloads to one recommendation."""
+    sym, status = x["symbol"], x["status"]
+    entry = x["entry_price"] or x["price"]                      # open trade: the price it was recommended at; otherwise the last close
+    last = x["price"]
+    stop = x["stop"]
+    tgt_pct = m["target_pct"] if m["target_pct"] else None
+    target = tick(sym, max(entry * (1 + tgt_pct / 100), last * 1.01), "up") if tgt_pct else None
+    qty = int((capital * x["size_pct_of_capital"] / 100) // entry) if capital and entry else 0
+    risk = (entry - stop) / entry * 100
+    out = dict(x, entry_price=round(entry, 2), exit_price=target, stop_loss_price=stop, target_return_pct=round((target / entry - 1) * 100, 2) if target else None,
+               risk_pct=round(risk, 2), reward_risk=round(((target / entry - 1) * 100) / risk, 2) if target and risk > 0 else None,
+               expected_return_pct=m["avg_return_pct"], historical_win_rate_pct=m["win_rate_pct"], quantity=qty, capital_used=round(qty * entry),
+               expected_profit=round(qty * entry * m["avg_return_pct"] / 100) if m["avg_return_pct"] is not None else None, max_loss=round(qty * (entry - stop)))
+    cond = lambda vals: dict(exchange="NSE", tradingsymbol=sym, trigger_values=vals, last_price=round(last, 2))
+    leg = lambda side, price: dict(exchange="NSE", tradingsymbol=sym, transaction_type=side, quantity=qty, order_type="LIMIT", product="CNC", price=price)
+    gtt = {}
+    if status in ("NEW", "WAITING"):                            # single-leg buy GTT, just above the last close so it has a direction
+        trig = tick(sym, last * 1.002, "up")
+        gtt["buy"] = dict(type="single", condition=cond([trig]), orders=[leg("BUY", tick(sym, trig * 1.005, "up"))])
+    if status != "EXIT TODAY" and target and qty:               # two-leg (OCO) sell GTT: stop-loss leg first, then target leg
+        sl_limit, tg_limit = tick(sym, stop * 0.99, "down"), tick(sym, target * 0.998, "down")
+        gtt["sell_oco"] = dict(type="two-leg", condition=cond([stop, target]), orders=[leg("SELL", sl_limit), leg("SELL", tg_limit)],
+                               place="after the buy has filled" if status != "OPEN" else "now")
+    if status == "EXIT TODAY":
+        gtt["note"] = "The rule has signalled an exit: sell at the next close. Cancel the open sell GTT."
+    out["gtt"] = gtt
+    return out
 
 
 @app.get("/api/top3")
 @app.get("/api/top3.csv")
 def top3():
+    """The recommendations and the log of past trades. Open trades stay listed as recommended, with exit_date "open"."""
     r, st = snapshot()
     if not r:
         return warming(st)
+    try:
+        cap = max(0.0, float(request.args.get("capital", 100000)))
+    except ValueError:
+        cap = 100000.0
     if request.args.get("format") == "csv" or request.path.endswith(".csv"):
-        cols = ["symbol", "action", "price", "stop", "stop_pct", "signal", "momentum", "size_pct_of_capital", "model_buys_today"]
-        lines = [",".join(cols + ["data_date", "stale"])] + [",".join('"%s"' % x.get(c, "") for c in cols) + f',{r["data_date"]},{st["stale"]}' for x in r["top3"]]
+        cols = ["symbol", "status", "entry_date", "entry_price", "exit_price", "stop_loss_price", "expected_return_pct", "target_return_pct", "risk_pct", "quantity", "exit_date", "signal"]
+        recs = [with_gtt(x, r["model"], cap) for x in r["top3"]]
+        lines = [",".join(cols + ["data_date", "stale"])] + [",".join('"%s"' % ("" if x.get(c) is None else x.get(c)) for c in cols) + f',{r["data_date"]},{st["stale"]}' for x in recs]
         return Response("\n".join(lines) + "\n", mimetype="text/csv")
-    return jsonify(dict(data_date=r["data_date"], generated_at=r["generated_at"], vix=r["vix"], rule=r["rule"], recommendations=r["top3"],
-                        sell_now=[h["symbol"] for h in r["holdings"] if h["action"] == "SELL"], note=r["note"], **st))
+    try:
+        lim = max(0, min(int(request.args.get("limit", 50)), 1000))
+    except ValueError:
+        lim = 50
+    return jsonify(dict(data_date=r["data_date"], generated_at=r["generated_at"], vix=r["vix"], rule=r["rule"], capital=cap, recommendations=[with_gtt(x, r["model"], cap) for x in r["top3"]],
+                        model=dict(r["model"], meaning="target_pct is the median gain of winning trades; avg_return_pct is the average result of every trade after costs (the expected return)"),
+                        past_trades=r["recent_trades"][:lim], note=r["note"], **st))
+
+
+@app.get("/api/history")
+def history():
+    """Chart data and trade statistics for the web page."""
+    r, st = snapshot()
+    if not r:
+        return warming(st)
+    return jsonify(dict(data_date=r["data_date"], vix=r["vix"], trade_stats=r["trade_stats"], backtest=r["backtest"], curve=r["curve"]))
 
 
 @app.post("/api/refresh")

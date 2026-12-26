@@ -25,20 +25,19 @@ function updateTop3() {
   const sh = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
   sh.clearContents();
   sh.getRange(1, 1, 1, 6).setValues([['Data date', d.data_date, 'VIX', d.vix, 'Stale?', d.stale ? 'YES' : 'no']]);
-  const head = ['Rank', 'Symbol', 'Action', 'Price', 'Stop', 'Signal', 'Size % of capital', 'Buys today?'];
-  const rows = d.recommendations.map((r, i) => [i + 1, r.symbol, r.action, r.price, r.stop, r.signal, r.size_pct_of_capital, r.model_buys_today]);
+  const head = ['Rank', 'Symbol', 'Status', 'Entry date', 'Entry price', 'Exit date', 'Price', 'Stop', 'Signal', 'Size % of capital'];
+  const rows = d.recommendations.map((r, i) => [i + 1, r.symbol, r.status, r.entry_date, r.entry_price, r.exit_date, r.price, r.stop, r.signal, r.size_pct_of_capital]);
   sh.getRange(3, 1, 1, head.length).setValues([head]).setFontWeight('bold');
   if (rows.length) sh.getRange(4, 1, rows.length, head.length).setValues(rows);
   else sh.getRange(4, 1).setValue(d.note);
-  if (d.sell_now.length) sh.getRange(8, 1).setValue('Sell now: ' + d.sell_now.join(', '));
   return d;
 }
 
 /** Optional: email yourself the list. */
 function emailTop3() {
   const d = updateTop3();
-  const lines = d.recommendations.map((r, i) => (i + 1) + '. ' + r.symbol + ' @ ' + r.price + '  stop ' + r.stop + '  ' + r.signal);
-  MailApp.sendEmail(Session.getActiveUser().getEmail(), 'Top 3 for ' + d.data_date, (lines.join('\n') || d.note) + (d.sell_now.length ? '\nSell: ' + d.sell_now.join(', ') : ''));
+  const lines = d.recommendations.map((r, i) => (i + 1) + '. ' + r.symbol + ' @ ' + r.price + '  stop ' + r.stop + '  ' + r.signal + '  ' + r.status + '  entry ' + r.entry_date + '  exit ' + r.exit_date);
+  MailApp.sendEmail(Session.getActiveUser().getEmail(), 'Top 3 for ' + d.data_date, (lines.join('\n') || d.note));
 }
 
 /** No script needed: in a Sheet cell, =IMPORTDATA("https://YOUR-APP.onrender.com/api/top3?format=csv") */
